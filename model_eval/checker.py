@@ -97,7 +97,10 @@ def type_checker(
 
     if possible_answer_type != None:
 
-        if type(value) == possible_answer_type or possible_answer == value:
+        if type(value) == possible_answer_type or (
+            (type(value) is bool) == (type(possible_answer) is bool)
+            and possible_answer == value
+        ):
             result["is_variable"] = True
             return result
     
@@ -350,6 +353,12 @@ def simple_function_checker(
             and type(value) == int
         ):
             value = float(value)
+
+        if expected_type_converted == bool:
+            if value == "true":
+                value = True
+            elif value == "false":
+                value = False
         
         type_check_result = type_checker(
             param,
@@ -364,6 +373,37 @@ def simple_function_checker(
         if not type_check_result["valid"]:
             result = {"valid": False, "error": type_check_result["error"], "error_type": type_check_result["error_type"]}
             return result
+
+        if expected_type_converted == bool:
+            expected_val = possible_answer[param]
+            if type(expected_val) is bool and (
+                type(value) is not bool or value != expected_val
+            ):
+                return {
+                    "valid": False,
+                    "error": [
+                        f"wrong value for parameter ({param}) of api ({func_name}): [expected: {expected_val}, real: [{value}]]"
+                    ],
+                    "error_type": "value_error:boolean",
+                }
+        elif expected_type_converted in (int, float):
+            expected_val = possible_answer[param]
+            if (
+                isinstance(expected_val, (int, float))
+                and type(expected_val) is not bool
+                and (
+                    type(value) is bool
+                    or not isinstance(value, (int, float))
+                    or value != expected_val
+                )
+            ):
+                return {
+                    "valid": False,
+                    "error": [
+                        f"wrong value for parameter ({param}) of api ({func_name}): [expected: {expected_val}, real: [{value}]]"
+                    ],
+                    "error_type": f"value_error:{expected_type_description}",
+                }
 
 
         if not is_variable:
@@ -511,6 +551,20 @@ def normal_checker(
     return result
 
 
+def _agent_values_equal(expected, actual) -> bool:
+    if (type(expected) is bool) != (type(actual) is bool):
+        return False
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        return expected.keys() == actual.keys() and all(
+            _agent_values_equal(expected[k], actual[k]) for k in expected
+        )
+    if isinstance(expected, list) and isinstance(actual, list):
+        return len(expected) == len(actual) and all(
+            _agent_values_equal(e, a) for e, a in zip(expected, actual)
+        )
+    return expected == actual
+
+
 def agent_checker(
 
     model_output: dict,
@@ -524,42 +578,77 @@ def agent_checker(
         "error_type": "class attributes wrong",
     }
 
-    # Extract scenario_name
-    scenario_name = list(possible_answer.keys())[0]
-    possible_answer = list(possible_answer.values())[0]
-    model_params = list(model_output.values())[0]
-
-    # Iterate through each parameter and its value in model_output
-    for model_param, model_value in model_params.items():
-        # Get the corresponding possible_answer_value
-        if model_param in possible_answer:
-            possible_answer_value = possible_answer[model_param]
-        else:
+    if not possible_answer:
+        if model_output:
             result["valid"] = False
-            result["error"].append(f"class({scenario_name}) attributes({model_param}) missing in possible_answer.")
+            result["error"].append("Unexpected class attributes in model_output.")
+        return result
+
+    # Extract scenario_name
+    scenario_name, possible_answer_attrs = next(iter(possible_answer.items()))
+
+    if not model_output:
+        result["valid"] = False
+        result["error"].append(f"class({scenario_name}) missing in model_output.")
+        return result
+
+    model_params = (
+        model_output[scenario_name]
+        if scenario_name in model_output
+        else next(iter(model_output.values()))
+    )
+    if not isinstance(model_params, dict):
+        result["valid"] = False
+        result["error"].append(
+            f"class({scenario_name}) attributes wrong, [expected: {possible_answer_attrs}, real: {model_params}]"
+        )
+        return result
+
+    # Iterate through each expected parameter and its value in possible_answer
+    for expected_param, possible_answer_value in possible_answer_attrs.items():
+        if expected_param not in model_params:
+            result["valid"] = False
+            result["error"].append(
+                f"class({scenario_name}) attributes({expected_param}) missing in model_output."
+            )
             continue
+
+        model_value = model_params[expected_param]
 
         # Check if possible_answer_value is of dictionary type
         if isinstance(possible_answer_value, dict):
+            if not isinstance(model_value, dict):
+                result["valid"] = False
+                result["error"].append(
+                    f"class({scenario_name}) attributes({expected_param}) wrong, [expected: {possible_answer_value}, real: {model_value}]"
+                )
+                continue
             # If it's a dictionary, compare each nested key-value pair
             for param, value in possible_answer_value.items():
                 if param not in model_value:
                     result["valid"] = False
                     result["error"].append(
-                        f"class({scenario_name}) attributes({model_param}) wrong, [expected: {possible_answer_value}, real: {model_value}]"
+                        f"class({scenario_name}) attributes({expected_param}) wrong, [expected: {possible_answer_value}, real: {model_value}]"
                     )
-                elif value != model_value[param]:
+                elif not _agent_values_equal(value, model_value[param]):
                     result["valid"] = False
                     result["error"].append(
-                        f"class({scenario_name}) attributes({model_param}.{param}) wrong, [expected: {value}, real: {model_value[param]}]"
+                        f"class({scenario_name}) attributes({expected_param}.{param}) wrong, [expected: {value}, real: {model_value[param]}]"
                     )
         else:
             # If it's not a dictionary, compare directly
-            if possible_answer_value != model_value:
+            if not _agent_values_equal(possible_answer_value, model_value):
                 result["valid"] = False
                 result["error"].append(
-                    f"class({scenario_name}) attributes({model_param}) wrong, [expected: {possible_answer_value}, real: {model_value}]"
+                    f"class({scenario_name}) attributes({expected_param}) wrong, [expected: {possible_answer_value}, real: {model_value}]"
                 )
+
+    for model_param in model_params:
+        if model_param not in possible_answer_attrs:
+            result["valid"] = False
+            result["error"].append(
+                f"class({scenario_name}) attributes({model_param}) missing in possible_answer."
+            )
 
     return result
 
